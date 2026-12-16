@@ -4,7 +4,7 @@ This project follows individual worms through contact, crossing, and temporary o
 
 ## Annotation Workbench
 
-[Download the Annotation Workbench](annotation_workbench.zip) · [View Source](workbench/annotation_workbench.html)
+[Download the Annotation Workbench](https://raw.githubusercontent.com/haythamlin1015-pixel/Elegans-annotations/main/annotation_workbench.zip) · [View Source](workbench/annotation_workbench.html)
 
 1. Unzip the download and open `annotation_workbench.html` in a modern browser.
 2. Open your microscopy frames and select **Bounding Boxes** or **Contours** under **Pre-annotation**.
