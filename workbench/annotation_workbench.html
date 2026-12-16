@@ -1,0 +1,296 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>C. elegans Annotation Workbench</title>
+<style>
+:root{color-scheme:light;--ink:#172631;--muted:#526875;--line:#d6e0e6;--accent:#075d72;--surface:#f4f8fa}
+*{box-sizing:border-box}
+body{margin:0;color:var(--ink);font:14px/1.45 system-ui,sans-serif;background:var(--surface)}
+header{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:15px 22px;background:white;border-bottom:1px solid var(--line)}
+h1{font-size:19px;margin:0} h2{font-size:14px;margin:0 0 12px}button,input,select{font:inherit}
+button,select{color:var(--ink);background:white;border:1px solid var(--line);border-radius:5px;padding:7px 10px}
+button:not(:disabled),select{cursor:pointer}button:hover:not(:disabled){border-color:var(--accent)}button:disabled{opacity:.45}
+button:focus-visible,select:focus-visible,input:focus-visible,canvas:focus-visible{outline:2px solid #0b879e;outline-offset:2px}
+.primary{background:var(--accent);border-color:var(--accent);color:white}.toolbar{display:flex;gap:6px;flex-wrap:wrap}
+.toolbar button[aria-pressed="true"]{background:#e3f1f5;border-color:var(--accent)}
+main{display:grid;grid-template-columns:minmax(135px,185px) minmax(300px,1fr) minmax(220px,265px);min-height:calc(100vh - 63px)}
+aside{background:white;padding:16px;min-width:0}aside:first-child{border-right:1px solid var(--line)}aside:last-child{border-left:1px solid var(--line)}
+section{min-width:0;padding:14px;display:flex;flex-direction:column;gap:10px}
+.stage{display:grid;place-items:center;min-height:300px;height:calc(100vh - 180px);background:#16262e;border-radius:6px;overflow:hidden;position:relative}
+canvas{display:block;max-width:100%;max-height:100%;object-fit:contain;touch-action:none;cursor:crosshair}
+#empty{position:absolute;color:#e3f0f4;padding:16px;text-align:center}#status{min-height:24px;margin:0;color:var(--muted)}
+.stack{display:grid;gap:8px}.stack label{display:grid;gap:3px;color:var(--muted)}.stack input[type=number]{width:100%;padding:6px;border:1px solid var(--line);border-radius:5px}
+.files,.objects{display:grid;gap:5px;margin-top:9px;max-height:32vh;overflow:auto}
+.files button,.objects button{text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.files button[aria-current=true],.objects button[aria-current=true]{border-color:var(--accent);background:#e3f1f5}
+.hint{color:var(--muted);font-size:12px;margin:8px 0 0}.line{border-top:1px solid var(--line);margin:15px 0}
+@media(max-width:880px){main{grid-template-columns:1fr}aside:first-child,aside:last-child{border:0}.stage{height:52vh}header{flex-wrap:wrap}}
+</style>
+<header><h1>C. elegans Annotation Workbench</h1><div class="toolbar"><button id="import">Import LabelMe JSON</button><button id="export" class="primary">Export Current Frame</button></div></header>
+<input id="images" type="file" accept="image/*" multiple hidden><input id="json" type="file" accept=".json,application/json" hidden>
+<main>
+<aside><h2>Frames</h2><button id="open">Open Images</button><div id="files" class="files"></div><p class="hint">Images stay on this device.</p></aside>
+<section>
+<div class="toolbar"><button data-tool="select" aria-pressed="true">Select / Edit</button><button data-tool="rectangle" aria-pressed="false">Draw Box</button><button data-tool="polygon" aria-pressed="false">Draw Contour</button><button id="finish">Close Contour</button><button id="undo">Undo</button><button id="remove">Delete</button></div>
+<div class="stage" id="stage"><div id="empty">Open microscopy images to begin.</div><canvas id="canvas" width="900" height="520" tabindex="0" aria-label="Image annotation canvas"></canvas></div>
+<p id="status" role="status" aria-live="polite"></p>
+</section>
+<aside>
+<h2>Pre-annotation</h2>
+<div class="stack">
+<label>Output<select id="geometry"><option value="rectangle">Bounding Boxes</option><option value="polygon">Contours</option></select></label>
+<label>Foreground<select id="polarity"><option value="dark">Dark on Light</option><option value="light">Light on Dark</option></select></label>
+<label>Minimum Area (px²)<input id="minArea" type="number" min="1" value="60" step="1"></label>
+<label>Maximum Frame Area (%)<input id="maxArea" type="number" min="1" max="100" value="25" step="1"></label>
+<button id="propose" class="primary">Generate Proposals</button>
+</div>
+<p class="hint">Intensity-based proposals work best on clear backgrounds. Touching worms can merge. Review every proposal before export.</p>
+<div class="line"></div><h2>Annotations</h2>
+<div class="toolbar"><button id="accept">Accept Selected</button><button id="reject">Discard Proposals</button></div>
+<div id="objects" class="objects"></div>
+</aside>
+</main>
+<script>
+"use strict";
+/* Portable LabelMe workflow. Geometry is stored in source-image coordinates. */
+function otsu(gray) {
+  const histogram = new Uint32Array(256);
+  let sum=0;
+  for(const v of gray){histogram[v]++;sum+=v;}
+  let count=0,partial=0,best=-1,threshold=0;
+  for(let t=0;t<256;t++){
+    count+=histogram[t];partial+=t*histogram[t];
+    if(!count||count===gray.length)continue;
+    const delta=partial/count-(sum-partial)/(gray.length-count);
+    const score=count*(gray.length-count)*delta*delta;
+    if(score>best){best=score;threshold=t;}
+  }
+  return best<0?null:threshold;
+}
+function outline(members, width, height, labels, id) {
+  const stride=width+1, segments=new Map();
+  function edge(a,b){const list=segments.get(a)||[];list.push(b);segments.set(a,list);}
+  for(const cell of members){
+    const x=cell%width,y=(cell-x)/width,p=y*stride+x;
+    if(y===0||labels[cell-width]!==id)edge(p,p+1);
+    if(x===width-1||labels[cell+1]!==id)edge(p+1,p+stride+1);
+    if(y===height-1||labels[cell+width]!==id)edge(p+stride+1,p+stride);
+    if(x===0||labels[cell-1]!==id)edge(p+stride,p);
+  }
+  let best=[],bestArea=0;
+  while(segments.size){
+    const start=segments.keys().next().value;let point=start,loop=[],closed=false;
+    while(segments.has(point)){
+      const x=point%stride;loop.push([x,(point-x)/stride]);
+      const exits=segments.get(point),next=exits.pop();
+      if(!exits.length)segments.delete(point);
+      point=next;
+      if(point===start){closed=true;break;}
+    }
+    if(!closed||loop.length<3)continue;
+    let area=0;
+    for(let i=0;i<loop.length;i++){const a=loop[i],b=loop[(i+1)%loop.length];area+=a[0]*b[1]-b[0]*a[1];}
+    if(Math.abs(area)>bestArea){bestArea=Math.abs(area);best=loop;}
+  }
+  return best.filter((b,i)=>{
+    const a=best[(i+best.length-1)%best.length],c=best[(i+1)%best.length];
+    return (b[0]-a[0])*(c[1]-b[1])!==(b[1]-a[1])*(c[0]-b[0]);
+  });
+}
+function proposals(gray,width,height,opts){
+  const threshold=otsu(gray);
+  if(threshold===null)return [];
+  const labels=new Uint32Array(gray.length),queue=new Uint32Array(gray.length),out=[];
+  const foreground=value=>opts.dark?value<=threshold:value>threshold;
+  let id=0;
+  for(let seed=0;seed<gray.length;seed++){
+    if(labels[seed]||!foreground(gray[seed]))continue;
+    labels[seed]=++id;queue[0]=seed;
+    let size=1,left=width,top=height,right=-1,bottom=-1;
+    const visit=i=>{if(!labels[i]&&foreground(gray[i])){labels[i]=id;queue[size++]=i;}};
+    for(let head=0;head<size;head++){
+      const cell=queue[head],x=cell%width,y=(cell-x)/width;
+      left=Math.min(left,x);right=Math.max(right,x);top=Math.min(top,y);bottom=Math.max(bottom,y);
+      if(x>0)visit(cell-1);if(x+1<width)visit(cell+1);
+      if(y>0)visit(cell-width);if(y+1<height)visit(cell+width);
+    }
+    if(size<opts.min||size>opts.max)continue;
+    const points=opts.type==="rectangle"?[[left,top],[right+1,bottom+1]]:outline(queue.subarray(0,size),width,height,labels,id);
+    if(points.length>=(opts.type==="rectangle"?2:3))out.push({type:opts.type,points,pending:true});
+  }
+  return out;
+}
+/* Workbench UI */
+const el=id=>document.getElementById(id),canvas=el("canvas"),ctx=canvas.getContext("2d"),files=[];
+let index=-1,selected=-1,tool="select",draft=[],drag=null;
+const current=()=>files[index];
+const status=s=>el("status").textContent=s;
+function saveUndo(){const f=current();f.undo.push(structuredClone(f.shapes));if(f.undo.length>40)f.undo.shift();}
+function lineShape(shape,color,fill){
+  const ps=shape.points;ctx.beginPath();
+  if(shape.type==="rectangle"){const [a,b]=ps;ctx.rect(a[0],a[1],b[0]-a[0],b[1]-a[1]);}
+  else{ctx.moveTo(...ps[0]);ps.slice(1).forEach(p=>ctx.lineTo(...p));ctx.closePath();}
+  const scale=canvas.width/(canvas.getBoundingClientRect().width||canvas.width);
+  ctx.lineWidth=2*scale;ctx.strokeStyle=color;ctx.fillStyle=fill;ctx.fill();ctx.stroke();
+}
+function render(){
+  const f=current();ctx.clearRect(0,0,canvas.width,canvas.height);
+  el("empty").style.display=f?"none":"block";
+  if(!f)return;
+  ctx.drawImage(f.image,0,0);
+  f.shapes.forEach((s,i)=>{
+    const color=i===selected?"#64e8ff":s.pending?"#ffcb72":"#83e5af";
+    lineShape(s,color,i===selected?"#64e8ff30":"#00000000");
+    if(i===selected){const r=4*canvas.width/(canvas.getBoundingClientRect().width||canvas.width);
+      for(const p of s.points){ctx.beginPath();ctx.arc(...p,r,0,Math.PI*2);ctx.fillStyle=color;ctx.fill();}}
+  });
+  if(draft.length&&tool==="polygon"){
+    ctx.beginPath();ctx.moveTo(...draft[0]);draft.slice(1).forEach(p=>ctx.lineTo(...p));
+    ctx.strokeStyle="#64e8ff";ctx.lineWidth=2*canvas.width/(canvas.getBoundingClientRect().width||canvas.width);ctx.stroke();
+  }
+  if(drag?.type==="rectangle")lineShape({type:"rectangle",points:[drag.start,drag.end]},"#64e8ff","#64e8ff25");
+}
+function menu(){
+  const f=current();
+  el("files").replaceChildren(...files.map((g,i)=>{
+    const b=document.createElement("button");b.textContent=g.file.name;b.setAttribute("aria-current",String(i===index));b.onclick=()=>openFrame(i);return b;
+  }));
+  el("objects").replaceChildren(...(f?.shapes||[]).map((s,i)=>{
+    const b=document.createElement("button");b.textContent=(i+1)+". "+(s.type==="rectangle"?"Box":"Contour")+(s.pending?" · Proposal":"");
+    b.setAttribute("aria-current",String(i===selected));b.onclick=()=>{selected=i;menu();render();};return b;
+  }));
+  el("accept").disabled=!f?.shapes[selected]?.pending;
+  el("reject").disabled=!f?.shapes.some(s=>s.pending);
+  el("remove").disabled=!f?.shapes[selected];el("undo").disabled=!f?.undo.length;
+  el("finish").disabled=draft.length<3;el("propose").disabled=!f;el("export").disabled=!f;el("import").disabled=!f;
+}
+function openFrame(i){
+  index=i;selected=-1;draft=[];drag=null;
+  const f=current();canvas.width=f.image.naturalWidth;canvas.height=f.image.naturalHeight;
+  status(f.file.name+" · "+canvas.width+" × "+canvas.height+" px");menu();render();
+}
+function setTool(next){
+  tool=next;draft=[];drag=null;
+  document.querySelectorAll("[data-tool]").forEach(b=>b.setAttribute("aria-pressed",String(b.dataset.tool===next)));
+  menu();render();
+}
+function update(message){status(message);menu();render();}
+function coords(e){
+  const r=canvas.getBoundingClientRect();
+  return [Math.max(0,Math.min(canvas.width,(e.clientX-r.left)*canvas.width/r.width)),
+    Math.max(0,Math.min(canvas.height,(e.clientY-r.top)*canvas.height/r.height))];
+}
+function inside(p,s){
+  if(s.type==="rectangle"){const [a,b]=s.points;return p[0]>=Math.min(a[0],b[0])&&p[0]<=Math.max(a[0],b[0])&&p[1]>=Math.min(a[1],b[1])&&p[1]<=Math.max(a[1],b[1]);}
+  let hit=false;
+  for(let i=0,j=s.points.length-1;i<s.points.length;j=i++){
+    const a=s.points[i],b=s.points[j];
+    if((a[1]>p[1])!==(b[1]>p[1])&&p[0]<(b[0]-a[0])*(p[1]-a[1])/(b[1]-a[1])+a[0])hit=!hit;
+  }
+  return hit;
+}
+el("open").onclick=()=>el("images").click();
+el("images").onchange=async e=>{
+  let failures=0;
+  for(const file of e.target.files){
+    const image=new Image(),url=URL.createObjectURL(file);image.src=url;
+    try{await image.decode();files.push({file,image,shapes:[],undo:[]});}
+    catch{failures++;}
+    finally{URL.revokeObjectURL(url);}
+  }
+  if(index<0&&files.length)openFrame(0);else menu();
+  if(failures)status(failures+" image(s) could not be opened.");
+  e.target.value="";
+};
+document.querySelectorAll("[data-tool]").forEach(b=>b.onclick=()=>setTool(b.dataset.tool));
+canvas.onpointerdown=e=>{
+  const f=current();if(!f||e.button!==0)return;
+  const p=coords(e);
+  if(tool==="polygon"){draft.push(p);menu();render();return;}
+  canvas.setPointerCapture(e.pointerId);
+  if(tool==="rectangle"){drag={type:"rectangle",start:p,end:p};return;}
+  const shape=f.shapes[selected],tol=9*canvas.width/canvas.getBoundingClientRect().width;
+  const vertex=shape?.points.findIndex(pt=>Math.hypot(pt[0]-p[0],pt[1]-p[1])<tol)??-1;
+  if(vertex>=0){saveUndo();drag={type:"vertex",vertex};return;}
+  selected=f.shapes.findLastIndex(s=>inside(p,s));menu();render();
+};
+canvas.onpointermove=e=>{
+  if(!drag)return;
+  if(drag.type==="rectangle")drag.end=coords(e);else current().shapes[selected].points[drag.vertex]=coords(e);
+  render();
+};
+canvas.onpointerup=e=>{
+  const f=current();if(!drag||!f)return;
+  if(drag.type==="rectangle"){
+    const a=drag.start,b=coords(e);
+    if(Math.abs(a[0]-b[0])>2&&Math.abs(a[1]-b[1])>2){saveUndo();f.shapes.push({type:"rectangle",points:[a,b],pending:false});selected=f.shapes.length-1;}
+  }
+  drag=null;update("Annotation updated.");
+};
+canvas.onpointercancel=()=>{drag=null;render();};
+el("finish").onclick=()=>{
+  if(draft.length<3)return;
+  const f=current();saveUndo();f.shapes.push({type:"polygon",points:draft,pending:false});
+  draft=[];selected=f.shapes.length-1;update("Contour added.");
+};
+el("undo").onclick=()=>{
+  const f=current();if(!f?.undo.length)return;
+  f.shapes=f.undo.pop();selected=-1;update("Last change undone.");
+};
+el("remove").onclick=()=>{
+  const f=current();if(!f?.shapes[selected])return;
+  saveUndo();f.shapes.splice(selected,1);selected=-1;update("Annotation deleted.");
+};
+el("accept").onclick=()=>{
+  const shape=current()?.shapes[selected];if(!shape?.pending)return;
+  saveUndo();shape.pending=false;update("Proposal accepted.");
+};
+el("reject").onclick=()=>{
+  const f=current();if(!f?.shapes.some(s=>s.pending))return;
+  saveUndo();f.shapes=f.shapes.filter(s=>!s.pending);selected=-1;update("Unreviewed proposals discarded.");
+};
+el("propose").onclick=()=>{
+  const f=current();if(!f)return;
+  const min=Number(el("minArea").value),maxPct=Number(el("maxArea").value);
+  if(!Number.isFinite(min)||min<1||!Number.isFinite(maxPct)||maxPct<1||maxPct>100){status("Enter a minimum area of at least 1 and a maximum area between 1% and 100%.");return;}
+  const scale=Math.min(1,1600/Math.max(canvas.width,canvas.height));
+  const processing=document.createElement("canvas");processing.width=Math.max(1,Math.round(canvas.width*scale));processing.height=Math.max(1,Math.round(canvas.height*scale));
+  const p=processing.getContext("2d",{willReadFrequently:true}),w=processing.width,h=processing.height;
+  p.drawImage(f.image,0,0,w,h);
+  const rgba=p.getImageData(0,0,w,h).data,gray=new Uint8Array(w*h);
+  for(let i=0;i<gray.length;i++){const j=i*4;gray[i]=(rgba[j]*77+rgba[j+1]*150+rgba[j+2]*29)>>8;}
+  const guesses=proposals(gray,w,h,{min:Math.max(1,min*w*h/(canvas.width*canvas.height)),max:maxPct*w*h/100,dark:el("polarity").value==="dark",type:el("geometry").value});
+  saveUndo();
+  f.shapes=f.shapes.filter(s=>!s.pending).concat(guesses.map(s=>({...s,points:s.points.map(([x,y])=>[x*canvas.width/w,y*canvas.height/h])})));
+  selected=-1;update(guesses.length+" proposal(s). Select a proposal and accept it after review.");
+};
+el("import").onclick=()=>el("json").click();
+el("json").onchange=async e=>{
+  const file=e.target.files[0],f=current();if(!file||!f)return;
+  try{
+    const original=JSON.parse(await file.text());
+    if(original.imageWidth!==canvas.width||original.imageHeight!==canvas.height||!Array.isArray(original.shapes))throw Error("Image dimensions do not match.");
+    const shapes=original.shapes.filter(s=>["rectangle","polygon"].includes(s.shape_type)&&Array.isArray(s.points)&&s.points.length>=(s.shape_type==="rectangle"?2:3)&&s.points.every(p=>Array.isArray(p)&&p.length===2&&p.every(Number.isFinite)));
+    saveUndo();f.shapes=f.shapes.concat(shapes.map(s=>({type:s.shape_type,points:s.points,pending:true,label:s.label,group:s.group_id??null,flags:s.flags??{}})));
+    update(shapes.length+" imported shape(s) added for review.");
+  }catch(err){status("Import failed. "+err.message);}
+  finally{e.target.value="";}
+};
+el("export").onclick=()=>{
+  const f=current();if(!f)return;
+  const accepted=f.shapes.filter(s=>!s.pending),pending=f.shapes.length-accepted.length;
+  const data={version:"5.0.1",flags:{},shapes:accepted.map(s=>({label:s.label||"worm",points:s.points,group_id:s.group??null,description:"",shape_type:s.type,flags:s.flags??{}})),imagePath:f.file.name,imageData:null,imageHeight:canvas.height,imageWidth:canvas.width};
+  const url=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:"application/json"})),a=document.createElement("a");
+  a.href=url;a.download=f.file.name.replace(/\.[^.]+$/,"")+".json";a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+  status(accepted.length+" annotation(s) exported. "+pending+" unreviewed proposal(s) excluded.");
+};
+canvas.onkeydown=e=>{
+  if(e.key==="Escape"){draft=[];update("Drawing cancelled.");}
+  if(e.key==="Enter"&&draft.length>=3){e.preventDefault();el("finish").click();}
+  if(e.key==="Delete"){e.preventDefault();el("remove").click();}
+  if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==="z"){e.preventDefault();el("undo").click();}
+};
+menu();
+</script>
+</html>
